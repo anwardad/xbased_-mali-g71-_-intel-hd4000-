@@ -99,11 +99,23 @@ VkResult hle_vk_idle(uint64_t ns, const char *what)
 {
     VkResult r = VK_SUCCESS;
     if (!g_hvk.caps.timeline_semaphore) {
-        /* Vulkan 1.1 without timeline semaphores: queue-idle is the portable
-         * completion primitive. It is intentionally synchronous on this fallback. */
-        hle_vk_queue_lock();
-        r = g_hvk.t.vkQueueWaitIdle(g_hvk.queue);
-        hle_vk_queue_unlock();
+        /* A fence marker lets the queue continue accepting work while the host
+         * waits; vkQueueWaitIdle here could deadlock with the presenter's queue. */
+        VkFence fence = VK_NULL_HANDLE;
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        r = g_hvk.t.vkCreateFence(g_hvk.dev, &fi, NULL, &fence);
+        if (r == VK_SUCCESS) {
+            VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            hle_vk_queue_lock();
+            r = g_hvk.t.vkQueueSubmit2(g_hvk.queue, 1, &si, fence);
+            hle_vk_queue_unlock();
+            if (r == VK_SUCCESS) {
+                /* Do not destroy an in-flight fence on timeout. The fallback
+                 * waits to completion rather than leaving an unsignaled fence. */
+                r = g_hvk.t.vkWaitForFences(g_hvk.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+            }
+            g_hvk.t.vkDestroyFence(g_hvk.dev, fence, NULL);
+        }
         hle_vk_check(r, what);
         return r;
     }
