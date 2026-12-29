@@ -98,7 +98,9 @@ void hle_vk_queue_unlock(void)
 VkResult hle_vk_idle(uint64_t ns, const char *what)
 {
     VkResult r = VK_SUCCESS;
-    if (!g_hvk.caps.timeline_semaphore) {
+    if (!g_hvk.caps.timeline_semaphore ||
+        g_hvk.t.vkWaitSemaphores == NULL ||
+        g_hvk.t.vkGetSemaphoreCounterValue == NULL) {
         /* A fence marker lets the queue continue accepting work while the host
          * waits; vkQueueWaitIdle here could deadlock with the presenter's queue. */
         VkFence fence = VK_NULL_HANDLE;
