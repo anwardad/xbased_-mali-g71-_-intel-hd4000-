@@ -92,8 +92,7 @@ typedef struct HleCaps {
                                    reports them; off (debug), taken as missing, as on AMD's:
                                    their 4-component forms then (vk/draw.c vfmt) */
     /* Below Vulkan 1.3 (older drivers, Mesa's hasvk): 1.3's parts from their
-     * extensions where the driver has them, else emulated (vk/compat.c); each
-     * true on a 1.3 device */
+     * extensions where the driver has them, else emulated (vk/compat.c). */
     bool vk13;                  /* Vulkan 1.3 core features and SPIR-V 1.6 */
     bool timeline_semaphore;    /* native timeline semaphore, else serialized queue completion */
     bool dyn_render;            /* dynamic rendering, else render passes (compat.c) */
@@ -176,7 +175,7 @@ extern HleVk g_hvk;
 
 /* 0 = ready; -1 = no Vulkan; -2 = floor not met (g_hvk.caps.missing).
  * Vulkan 1.1 is the floor's version: 1.2's and 1.3's parts come from their
- * extensions (timeline semaphores required) or vk/compat.c. */
+ * extensions where available or vk/compat.c; timeline semaphores are optional. */
 int hle_vk_init(void);
 /* The back end is up (hle_back_start done): other threads may use g_hvk. */
 bool hle_vk_ready(void);
