@@ -941,8 +941,9 @@ static void submit(uint64_t value)
     HleFrame *f = &g_back.fr[g_back.cur];
     VkCommandBufferSubmitInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = f->cb };
+    VkSemaphore sem = hle_tl_sem();
     VkSemaphoreSubmitInfo sig = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = hle_tl_sem(),
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = sem,
         .value = value, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
     bool has_cb = g_back.recording;
     if (has_cb) {
@@ -952,7 +953,7 @@ static void submit(uint64_t value)
     VkSubmitInfo2 si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .commandBufferInfoCount = has_cb ? 1 : 0, .pCommandBufferInfos = &cbi,
-        .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig };
+        .signalSemaphoreInfoCount = sem ? 1 : 0, .pSignalSemaphoreInfos = sem ? &sig : NULL };
     int64_t ts = hle_prof_begin();
     uint32_t pa = hle_hitch_enter(HLE_ACT_SUBMIT);
     hle_vk_queue_lock();
