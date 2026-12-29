@@ -99,25 +99,12 @@ VkResult hle_vk_idle(uint64_t ns, const char *what)
 {
     VkResult r = VK_SUCCESS;
     if (!g_hvk.caps.timeline_semaphore) {
-        /* Vulkan 1.1 drivers without VK_KHR_timeline_semaphore: a fence marks
-         * the end of the queue without requiring any optional semaphore feature. */
-        VkFence fence = VK_NULL_HANDLE;
-        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        r = g_hvk.t.vkCreateFence(g_hvk.dev, &fi, NULL, &fence);
-        if (r == VK_SUCCESS) {
-            VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-            hle_vk_queue_lock();
-            r = g_hvk.t.vkQueueSubmit2(g_hvk.queue, 1, &si, fence);
-            hle_vk_queue_unlock();
-            if (r == VK_SUCCESS) {
-                r = g_hvk.t.vkWaitForFences(g_hvk.dev, 1, &fence, VK_TRUE,
-                                             ns ? ns : UINT64_MAX);
-            }
-            g_hvk.t.vkDestroyFence(g_hvk.dev, fence, NULL);
-        }
-        if (r != VK_TIMEOUT) {
-            hle_vk_check(r, what);
-        }
+        /* Vulkan 1.1 without timeline semaphores: queue-idle is the portable
+         * completion primitive. It is intentionally synchronous on this fallback. */
+        hle_vk_queue_lock();
+        r = g_hvk.t.vkQueueWaitIdle(g_hvk.queue);
+        hle_vk_queue_unlock();
+        hle_vk_check(r, what);
         return r;
     }
 
