@@ -358,22 +358,35 @@ static void *watch_thread(void *opaque)
             hle_event_wait(&g_tl.ev);
             continue;
         }
-        uint64_t want = done + 1;
-        VkResult r = hle_tl_sem_wait(g_tl.sem, want, 100 * 1000 * 1000ull);
-        if (r == VK_TIMEOUT) {
-            if (++g_tl.timeouts % 10 == 0) {
-                hle_log("xbased-hle-back", "GPU has not reached %llu for %llu s",
-                        (unsigned long long)want,
-                        (unsigned long long)(g_tl.timeouts / 10));
-            }
-            continue;
-        }
-        if (r != VK_SUCCESS) {
-            wait_failed(r, "vkWaitSemaphores (timeline)", want);
-            return NULL;
-        }
         uint64_t v = 0;
-        T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
+        if (!g_hvk.caps.timeline_semaphore) {
+            /* Older Vulkan 1.1 drivers: serialize completion through the queue.
+             * This is slower than native timelines but keeps resource lifetimes correct. */
+            hle_vk_queue_lock();
+            VkResult r = T.vkQueueWaitIdle(g_hvk.queue);
+            hle_vk_queue_unlock();
+            if (r != VK_SUCCESS) {
+                wait_failed(r, "vkQueueWaitIdle (timeline fallback)", done + 1);
+                return NULL;
+            }
+            v = hle_atomic_read(&g_tl.submitted);
+        } else {
+            uint64_t want = done + 1;
+            VkResult r = hle_tl_sem_wait(g_tl.sem, want, 100 * 1000 * 1000ull);
+            if (r == VK_TIMEOUT) {
+                if (++g_tl.timeouts % 10 == 0) {
+                    hle_log("xbased-hle-back", "GPU has not reached %llu for %llu s",
+                            (unsigned long long)want,
+                            (unsigned long long)(g_tl.timeouts / 10));
+                }
+                continue;
+            }
+            if (r != VK_SUCCESS) {
+                wait_failed(r, "vkWaitSemaphores (timeline)", want);
+                return NULL;
+            }
+            T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
+        }
         done = v;
         publish(v);
         if (g_tl.on_complete) {
@@ -415,13 +428,17 @@ VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
 
 int hle_tl_init(void (*on_complete)(uint64_t))
 {
-    VkSemaphoreTypeCreateInfo ti = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
-    VkSemaphoreCreateInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti };
-    if (T.vkCreateSemaphore(g_hvk.dev, &si, NULL, &g_tl.sem) != VK_SUCCESS) {
-        return -1;
+    if (g_hvk.caps.timeline_semaphore) {
+        VkSemaphoreTypeCreateInfo ti = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
+        VkSemaphoreCreateInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti };
+        if (T.vkCreateSemaphore(g_hvk.dev, &si, NULL, &g_tl.sem) != VK_SUCCESS) {
+            return -1;
+        }
+    } else {
+        hle_log("xbased-hle-back", "vk: timeline semaphores unavailable; using serialized queue completion");
     }
     g_tl.on_complete = on_complete;
     hle_mutex_init(&g_land.lock);
@@ -468,13 +485,24 @@ void hle_tl_wait(uint64_t value)
     }
     uint32_t pa = hle_hitch_enter(HLE_ACT_GPU);
     while (hle_tl_completed() < value) {
-        const VkResult r = hle_tl_sem_wait(g_tl.sem, value, 100 * 1000 * 1000ull);
-        if (r != VK_SUCCESS && r != VK_TIMEOUT) {
-            wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
+        if (!g_hvk.caps.timeline_semaphore) {
+            hle_vk_queue_lock();
+            const VkResult r = T.vkQueueWaitIdle(g_hvk.queue);
+            hle_vk_queue_unlock();
+            if (r != VK_SUCCESS) {
+                wait_failed(r, "vkQueueWaitIdle (timeline fallback)", value);
+                break;
+            }
+            publish(hle_atomic_read(&g_tl.submitted));
+        } else {
+            const VkResult r = hle_tl_sem_wait(g_tl.sem, value, 100 * 1000 * 1000ull);
+            if (r != VK_SUCCESS && r != VK_TIMEOUT) {
+                wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
+            }
+            uint64_t v = 0;
+            T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
+            publish(v);
         }
-        uint64_t v = 0;
-        T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
-        publish(v);
     }
     hle_hitch_leave(pa);
 }
