@@ -799,9 +799,18 @@ static bool init(void)
 {
     volkLoadDeviceTable(&g_ps.t, g_hvk.dev);
     hle_compat_install(&g_ps.t);        /* below 1.3: as the back end's table */
-    VkSemaphoreTypeCreateInfo tci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
-    VkSemaphoreCreateInfo tsi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &tci };
+    /* Presenter timeline values are optional too. Older Vulkan 1.1 drivers
+     * use queue-idle completion below instead. */
+    if (g_hvk.caps.timeline_semaphore) {
+        VkSemaphoreTypeCreateInfo tci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                          .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+        VkSemaphoreCreateInfo tsi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &tci };
+        if (T.vkCreateSemaphore(g_hvk.dev, &tsi, NULL, &g_ps.tl) != VK_SUCCESS) {
+            g_hvk.caps.timeline_semaphore = false;
+            g_ps.tl = VK_NULL_HANDLE;
+            hle_log("xbased-hle-back", "present: timeline creation failed; using queue-idle completion");
+        }
+    }
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
@@ -813,8 +822,7 @@ static bool init(void)
         { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL } };
     VkDescriptorSetLayoutCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b };
-    if (T.vkCreateSemaphore(g_hvk.dev, &tsi, NULL, &g_ps.tl) != VK_SUCCESS ||
-        T.vkCreateSampler(g_hvk.dev, &sci, NULL, &g_ps.smp) != VK_SUCCESS ||
+    if (T.vkCreateSampler(g_hvk.dev, &sci, NULL, &g_ps.smp) != VK_SUCCESS ||
         T.vkCreateSampler(g_hvk.dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                                               .magFilter = VK_FILTER_NEAREST,
                                                               .minFilter = VK_FILTER_NEAREST,
@@ -994,12 +1002,24 @@ static void image_came(void)
     }
 }
 
-/* The presenter's submits up to v done, for up to ns */
+/* The presenter's submits up to v done, for up to ns. Without a
+ * usable timeline semaphore, queue-idle is the conservative Vulkan 1.1 path. */
+static VkResult wait_present_value(uint64_t v, uint64_t ns)
+{
+    if (!g_ps.tl || !g_hvk.caps.timeline_semaphore) {
+        hle_vk_queue_lock();
+        const VkResult r = T.vkQueueWaitIdle(g_hvk.queue);
+        hle_vk_queue_unlock();
+        return r;
+    }
+    return hle_tl_sem_wait(g_ps.tl, v, ns);
+}
+
 static VkResult wait_passes(uint64_t v, uint64_t ns)
 {
     const int64_t t0 = hle_now_ns();
     VkResult r;
-    while ((r = hle_tl_sem_wait(g_ps.tl, v, MIN(ns, 50000000ull))) == VK_TIMEOUT &&
+    while ((r = wait_present_value(v, MIN(ns, 50000000ull))) == VK_TIMEOUT &&
            (uint64_t)(hle_now_ns() - t0) < ns) {
         image_late(v);
     }
@@ -1147,7 +1167,7 @@ static struct timespec in_ns(uint64_t ns)
 #define REFRESH_ROOM 300000ull  /* from the GPU's end to the display, at the least */
 static VkResult wait_refresh(VkSwapchainKHR sc, uint64_t id, uint64_t *at)
 {
-    const VkResult r = hle_tl_sem_wait(g_ps.tl, __atomic_load_n(&g_pvalue[id % PW_KEPT], __ATOMIC_ACQUIRE), PW_WAIT_NS);
+    const VkResult r = wait_present_value(__atomic_load_n(&g_pvalue[id % PW_KEPT], __ATOMIC_ACQUIRE), PW_WAIT_NS);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -2228,7 +2248,7 @@ static void shot_write(void)
 static void *shot_thread(void *arg)
 {
     (void)arg;
-    const VkResult r = hle_tl_sem_wait(g_ps.tl, g_sj.value, 5000000000ull);
+    const VkResult r = wait_present_value(g_sj.value, 5000000000ull);
     if (r == VK_SUCCESS) {
         shot_write();
     } else {
@@ -2381,7 +2401,7 @@ uint64_t hle_present_last(void)
 
 bool hle_present_done(uint64_t picture, uint64_t timeout_ns)
 {
-    return picture && hle_tl_sem_wait(g_ps.tl, picture, timeout_ns) == VK_SUCCESS;
+    return picture && wait_present_value(picture, timeout_ns) == VK_SUCCESS;
 }
 
 void hle_present_at(uint64_t ns)
@@ -3441,7 +3461,7 @@ static void ov_textures(VkCommandBuffer cb, PsFrame *f)
     for (uint32_t i = 1; i < OV_TEX_MAX; i++) {
         OvTex *t = &g_ov.tex[i];
         if (t->state == 3) {
-            if (hle_tl_sem_wait(g_ps.tl, t->dead_at, 0) == VK_SUCCESS) {
+            if (wait_present_value(t->dead_at, 0) == VK_SUCCESS) {
                 ov_destroy(t);
             } else {
                 g_ov.dirty = true;      /* still sampled: a later refresh */
@@ -3794,7 +3814,7 @@ static void wait_brief(uint64_t value)
     static unsigned s_skip, s_next = WAIT_SKIP;
     if (s_skip) {
         s_skip--;
-    } else if (hle_tl_sem_wait(g_ps.tl, value, WAIT_BRIEF_NS) == VK_TIMEOUT) {
+    } else if (wait_present_value(value, WAIT_BRIEF_NS) == VK_TIMEOUT) {
         s_skip = s_next;
         s_next = MIN(s_next * 2, WAIT_SKIP_MAX);
     } else {
@@ -4272,16 +4292,20 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
     const uint64_t value = g_ps.submitted + 1;
     VkSemaphoreSubmitInfo wait = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = f->acquired,
                                    .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT };
+    const bool timeline = g_ps.tl != VK_NULL_HANDLE && g_hvk.caps.timeline_semaphore;
     VkSemaphoreSubmitInfo sig[2] = {
         { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.tl, .value = value,
           .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
         { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.drawn[g_ps.idx],
           .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
     VkCommandBufferSubmitInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb };
+    const uint32_t signal_count = cpu_wait ? (timeline ? 1u : 0u) : (timeline ? 2u : 1u);
+    const VkSemaphoreSubmitInfo *signals = timeline ? sig : &sig[1];
     VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
                          .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1,
-                         .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = cpu_wait ? 1 : 2,
-                         .pSignalSemaphoreInfos = sig };
+                         .pCommandBuffers = NULL, .commandBufferInfoCount = 1,
+                         .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = signal_count,
+                         .pSignalSemaphoreInfos = signal_count ? signals : NULL };
     hle_vk_queue_lock();
     const int64_t ts0 = hle_now_ns();
     g_ahead[value % AHEAD_KEPT] = hle_tl_submitted();
