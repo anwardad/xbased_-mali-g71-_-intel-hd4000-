@@ -433,10 +433,19 @@ static void *watch_thread(void *opaque)
  * the GPU work it waits for is milliseconds. */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
 {
-    if (likely(!hle_quirk(HLE_QUIRK_NO_SEM_WAIT))) {
+    /* A driver may advertise timeline semaphores while the loader cannot
+     * provide every entry point. Never call through a missing dispatch slot. */
+    const bool can_wait = T.vkWaitSemaphores != NULL &&
+                          !hle_quirk(HLE_QUIRK_NO_SEM_WAIT);
+    if (can_wait) {
         VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                                    .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value };
         return T.vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
+    }
+    if (T.vkGetSemaphoreCounterValue == NULL) {
+        hle_log("xbased-hle-back",
+                "vk: timeline wait unavailable (vkWaitSemaphores and counter query missing)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const int64_t end = hle_now_ns() + (int64_t)timeout_ns;
     struct timespec nap = { 0, 500 * 1000 };
@@ -458,6 +467,13 @@ VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
 
 int hle_tl_init(void (*on_complete)(uint64_t))
 {
+    if (g_hvk.caps.timeline_semaphore &&
+        (T.vkGetSemaphoreCounterValue == NULL ||
+         (T.vkWaitSemaphores == NULL && !hle_quirk(HLE_QUIRK_NO_SEM_WAIT)))) {
+        hle_log("xbased-hle-back",
+                "vk: timeline entry points incomplete; using fence-backed completion");
+        g_hvk.caps.timeline_semaphore = false;
+    }
     if (g_hvk.caps.timeline_semaphore) {
         VkSemaphoreTypeCreateInfo ti = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
