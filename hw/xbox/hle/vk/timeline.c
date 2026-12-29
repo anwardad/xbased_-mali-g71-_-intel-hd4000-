@@ -19,11 +19,19 @@
 
 #define T (g_hvk.t)
 
+typedef struct HleTlFence {
+    VkFence fence;
+    uint64_t value;
+    struct HleTlFence *next;
+} HleTlFence;
+
 static struct {
     VkSemaphore sem;
     uint64_t submitted, completed, timeouts;
     HleThread thread;
     HleEvent ev;
+    HleMutex fence_lock;
+    HleTlFence *fence_head, *fence_tail;
     void (*on_complete)(uint64_t);
 } g_tl;
 
@@ -360,16 +368,38 @@ static void *watch_thread(void *opaque)
         }
         uint64_t v = 0;
         if (!g_hvk.caps.timeline_semaphore) {
-            /* Older Vulkan 1.1 drivers: serialize completion through the queue.
-             * This is slower than native timelines but keeps resource lifetimes correct. */
-            hle_vk_queue_lock();
-            VkResult r = T.vkQueueWaitIdle(g_hvk.queue);
-            hle_vk_queue_unlock();
+            /* A per-submit fence preserves queue progress without blocking
+             * the queue lock while the GPU is working. */
+            hle_mutex_lock(&g_tl.fence_lock);
+            HleTlFence *entry = g_tl.fence_head;
+            hle_mutex_unlock(&g_tl.fence_lock);
+            if (!entry) {
+                hle_event_wait(&g_tl.ev);
+                continue;
+            }
+            VkResult r = T.vkWaitForFences(g_hvk.dev, 1, &entry->fence, VK_TRUE,
+                                           100 * 1000 * 1000ull);
+            if (r == VK_TIMEOUT) {
+                if (++g_tl.timeouts % 10 == 0) {
+                    hle_log("xbased-hle-back", "GPU has not reached %llu for %llu s",
+                            (unsigned long long)entry->value,
+                            (unsigned long long)(g_tl.timeouts / 10));
+                }
+                continue;
+            }
             if (r != VK_SUCCESS) {
-                wait_failed(r, "vkQueueWaitIdle (timeline fallback)", done + 1);
+                wait_failed(r, "vkWaitForFences (timeline fallback)", entry->value);
                 return NULL;
             }
-            v = hle_atomic_read(&g_tl.submitted);
+            hle_mutex_lock(&g_tl.fence_lock);
+            g_tl.fence_head = entry->next;
+            if (!g_tl.fence_head) {
+                g_tl.fence_tail = NULL;
+            }
+            hle_mutex_unlock(&g_tl.fence_lock);
+            v = entry->value;
+            T.vkDestroyFence(g_hvk.dev, entry->fence, NULL);
+            g_free(entry);
         } else {
             uint64_t want = done + 1;
             VkResult r = hle_tl_sem_wait(g_tl.sem, want, 100 * 1000 * 1000ull);
@@ -441,6 +471,7 @@ int hle_tl_init(void (*on_complete)(uint64_t))
         hle_log("xbased-hle-back", "vk: timeline semaphores unavailable; using serialized queue completion");
     }
     g_tl.on_complete = on_complete;
+    hle_mutex_init(&g_tl.fence_lock);
     hle_mutex_init(&g_land.lock);
     hle_event_init(&g_tl.ev, false);
     hle_thread_create(&g_tl.thread, "hle.timeline", watch_thread, NULL,
@@ -453,8 +484,21 @@ VkSemaphore hle_tl_sem(void)
     return g_tl.sem;
 }
 
-void hle_tl_signaled(uint64_t value)
+void hle_tl_signaled(uint64_t value, VkFence fence)
 {
+    if (fence) {
+        HleTlFence *entry = g_new0(HleTlFence, 1);
+        entry->fence = fence;
+        entry->value = value;
+        hle_mutex_lock(&g_tl.fence_lock);
+        if (g_tl.fence_tail) {
+            g_tl.fence_tail->next = entry;
+        } else {
+            g_tl.fence_head = entry;
+        }
+        g_tl.fence_tail = entry;
+        hle_mutex_unlock(&g_tl.fence_lock);
+    }
     hle_atomic_set(&g_tl.submitted, value);
     hle_event_set(&g_tl.ev);
 }
@@ -484,17 +528,13 @@ void hle_tl_wait(uint64_t value)
         return;
     }
     uint32_t pa = hle_hitch_enter(HLE_ACT_GPU);
-    while (hle_tl_completed() < value) {
-        if (!g_hvk.caps.timeline_semaphore) {
-            hle_vk_queue_lock();
-            const VkResult r = T.vkQueueWaitIdle(g_hvk.queue);
-            hle_vk_queue_unlock();
-            if (r != VK_SUCCESS) {
-                wait_failed(r, "vkQueueWaitIdle (timeline fallback)", value);
-                break;
-            }
-            publish(hle_atomic_read(&g_tl.submitted));
-        } else {
+    if (!g_hvk.caps.timeline_semaphore) {
+        struct timespec nap = { 0, 500 * 1000 };
+        while (hle_tl_completed() < value && !hle_vk_lost()) {
+            nanosleep(&nap, NULL);
+        }
+    } else {
+        while (hle_tl_completed() < value) {
             const VkResult r = hle_tl_sem_wait(g_tl.sem, value, 100 * 1000 * 1000ull);
             if (r != VK_SUCCESS && r != VK_TIMEOUT) {
                 wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
