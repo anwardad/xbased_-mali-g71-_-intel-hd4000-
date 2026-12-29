@@ -954,15 +954,26 @@ static void submit(uint64_t value)
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .commandBufferInfoCount = has_cb ? 1 : 0, .pCommandBufferInfos = &cbi,
         .signalSemaphoreInfoCount = sem ? 1 : 0, .pSignalSemaphoreInfos = sem ? &sig : NULL };
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult r = VK_SUCCESS;
+    if (!sem) {
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        r = T.vkCreateFence(g_hvk.dev, &fi, NULL, &fence);
+    }
     int64_t ts = hle_prof_begin();
     uint32_t pa = hle_hitch_enter(HLE_ACT_SUBMIT);
-    hle_vk_queue_lock();
-    VkResult r = T.vkQueueSubmit2(g_hvk.queue, 1, &si, VK_NULL_HANDLE);
-    hle_vk_queue_unlock();
+    if (r == VK_SUCCESS) {
+        hle_vk_queue_lock();
+        r = T.vkQueueSubmit2(g_hvk.queue, 1, &si, fence);
+        hle_vk_queue_unlock();
+    }
     hle_hitch_leave(pa);
     hle_prof_end(HLE_PROF_SUBMIT, ts);
     if (r != VK_SUCCESS) {
         /* value would never signal: every wait for it would hang */
+        if (fence) {
+            T.vkDestroyFence(g_hvk.dev, fence, NULL);
+        }
         hle_vk_lose(r, "vkQueueSubmit2");
     }
     if (has_cb) {
@@ -974,7 +985,7 @@ static void submit(uint64_t value)
     hle_surf_stamp_parked(value);       /* parked destroys wait for this submit */
     vis_stamp(value);
     hle_draw_tex_stamp(value);
-    hle_tl_signaled(value);
+    if (r == VK_SUCCESS) hle_tl_signaled(value, fence);
     g_back.st.submits++;
 }
 
