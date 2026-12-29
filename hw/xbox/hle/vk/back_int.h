@@ -12,8 +12,7 @@
 int hle_tl_init(void (*on_complete)(uint64_t completed));
 VkSemaphore hle_tl_sem(void);
 void hle_tl_signaled(uint64_t value, VkFence fence);
-/* Wait for a timeline semaphore's value: the driver's host wait, or with
- * no_sem_wait a poll of the counter in userspace (quirks.c). */
+/* Wait for a native timeline semaphore's value (when the device has one). */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns);
 
 /* Resolution scale (the surface_scale setting, 1-4, read at DEVICE_CREATE):
