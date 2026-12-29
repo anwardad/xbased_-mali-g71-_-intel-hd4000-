@@ -4303,7 +4303,6 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
     const VkSemaphoreSubmitInfo *signals = timeline ? sig : &sig[1];
     VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
                          .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1,
-                         .pCommandBuffers = NULL, .commandBufferInfoCount = 1,
                          .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = signal_count,
                          .pSignalSemaphoreInfos = signal_count ? signals : NULL };
     hle_vk_queue_lock();
