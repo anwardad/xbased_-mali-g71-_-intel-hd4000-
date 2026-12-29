@@ -1,0 +1,85 @@
+name: Android Mali-G71 compatibility APK
+
+on:
+  push:
+    branches:
+      - fix/mali-g71-timeline-fallback
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-mali-g71-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Build Android ARM64 APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      NDK_VERSION: 29.0.14206865
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xbased
+
+      - name: Android and Gradle tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" < <(yes) > /dev/null
+          fi
+          curl -fsSL -o gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip" | sha256sum -c -
+          unzip -q gradle.zip && rm gradle.zip
+
+      - name: Restore Android dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps
+          key: deps-android-${{ hashFiles('xbased/tools/fetch_deps.sh', 'xbased/.github/workflows/packages.yml') }}
+
+      - name: Fetch Android dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash xbased/tools/fetch_deps.sh "$PWD/deps"
+          rustup target add aarch64-linux-android
+          TC=$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$TC/aarch64-linux-android29-clang
+          export CXX_aarch64_linux_android=$TC/aarch64-linux-android29-clang++
+          export AR_aarch64_linux_android=$TC/llvm-ar CXXSTDLIB_aarch64_linux_android=c++_static
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android29-clang
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,librashader.so"
+          cd deps/librashader-src
+          cargo run -q -p librashader-build-script -- --profile optimized --target aarch64-linux-android
+          mkdir -p ../librashader-android
+          "$TC/llvm-strip" --strip-unneeded -o ../librashader-android/librashader.so target/aarch64-linux-android/optimized/librashader.so
+          rm -rf target
+
+      - name: Cache Android dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: deps-android-${{ hashFiles('xbased/tools/fetch_deps.sh', 'xbased/.github/workflows/packages.yml') }}
+
+      - name: Build and package APK
+        run: |
+          JAVA_HOME=$JAVA_HOME_21_X64 GRADLE=$PWD/gradle-8.14.3/bin/gradle bash xbased/tools/release/package_android.sh "$PWD/dist"
+          grep -E '^(CMAKE_BUILD_TYPE|XBASED_LTO|XBASED_DEVCTL|XBASED_DIAG|XBASED_CPU_DIAG)[:=]' dist/android-build/CMakeCache.txt
+          unzip -l dist/*.apk | grep -E '\.so$'
+          sha256sum dist/*.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xbased-android-arm64-mali-g71-test
+          path: dist/*.apk
+          retention-days: 7
+          if-no-files-found: error
