@@ -97,9 +97,32 @@ void hle_vk_queue_unlock(void)
 
 VkResult hle_vk_idle(uint64_t ns, const char *what)
 {
-    static VkSemaphore s_sem;           /* (a timeline's; both the lock's) */
-    static uint64_t s_at;
     VkResult r = VK_SUCCESS;
+    if (!g_hvk.caps.timeline_semaphore) {
+        /* Vulkan 1.1 drivers without VK_KHR_timeline_semaphore: a fence marks
+         * the end of the queue without requiring any optional semaphore feature. */
+        VkFence fence = VK_NULL_HANDLE;
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        r = g_hvk.t.vkCreateFence(g_hvk.dev, &fi, NULL, &fence);
+        if (r == VK_SUCCESS) {
+            VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            hle_vk_queue_lock();
+            r = g_hvk.t.vkQueueSubmit2(g_hvk.queue, 1, &si, fence);
+            hle_vk_queue_unlock();
+            if (r == VK_SUCCESS) {
+                r = g_hvk.t.vkWaitForFences(g_hvk.dev, 1, &fence, VK_TRUE,
+                                             ns ? ns : UINT64_MAX);
+            }
+            g_hvk.t.vkDestroyFence(g_hvk.dev, fence, NULL);
+        }
+        if (r != VK_TIMEOUT) {
+            hle_vk_check(r, what);
+        }
+        return r;
+    }
+
+    static VkSemaphore s_sem;
+    static uint64_t s_at;
     hle_vk_queue_lock();
     if (!s_sem) {
         VkSemaphoreTypeCreateInfo ti = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -107,7 +130,6 @@ VkResult hle_vk_idle(uint64_t ns, const char *what)
         VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti };
         r = g_hvk.t.vkCreateSemaphore(g_hvk.dev, &ci, NULL, &s_sem);
     }
-    /* a mark behind all of it */
     const uint64_t v = s_at + 1;
     if (r == VK_SUCCESS) {
         VkSemaphoreSubmitInfo sig = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s_sem, .value = v,
@@ -796,7 +818,7 @@ static int vk_init_one(void)
               p12.driverID == VK_DRIVER_ID_MESA_RADV;
     c->zsteps = 1;                      /* (until they are known: vk/zcheck.h) */
     c->bias_unit = c->bias_unit16 = 1.0f;
-    need(c, ok_tl, "timelineSemaphore");
+    c->timeline_semaphore = ok_tl;  /* optional: timeline.c has a fence-backed fallback */
     /* the bindless set: its arrays indexed nonuniformEXT, written while bound */
     c->bindless = ok_rda && ok_pb && ok_uab && ok_nui &&
                   l_img >= 3 * HLE_MAX_IMAGES && l_set_img >= 3 * HLE_MAX_IMAGES &&
@@ -988,7 +1010,7 @@ static int vk_init_one(void)
      * them (Mesa's hasvk on Broadwell's HD 5500, #378) */
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13,
-        .timelineSemaphore = VK_TRUE,
+        .timelineSemaphore = c->timeline_semaphore,
         .runtimeDescriptorArray = c->bindless, .descriptorBindingPartiallyBound = c->bindless,
         .descriptorBindingSampledImageUpdateAfterBind = c->bindless,
         .shaderSampledImageArrayNonUniformIndexing = c->bindless,
@@ -997,7 +1019,7 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = v13 ? &f12 : NULL };
     /* below 1.3: the parts' own structs (no demote: SPIR-V 1.3 discards) */
     VkPhysicalDeviceTimelineSemaphoreFeatures f_tl = {
-        .sType = q_tl.sType, .timelineSemaphore = VK_TRUE };
+        .sType = q_tl.sType, .timelineSemaphore = c->timeline_semaphore };
     VkPhysicalDeviceDescriptorIndexingFeatures f_di = {
         .sType = q_di.sType, .runtimeDescriptorArray = VK_TRUE,
         .descriptorBindingPartiallyBound = VK_TRUE,
@@ -1034,7 +1056,7 @@ static int vk_init_one(void)
                                      .legacyVertexAttributes = VK_TRUE };
     tail = v13 ? (VkBaseOutStructure *)&f13 : (VkBaseOutStructure *)&f;
     if (!v13) {
-        chain(&tail, &f_tl);
+        if (c->timeline_semaphore) chain(&tail, &f_tl);
         if (c->bindless) chain(&tail, &f_di);
         if (c->host_query_reset) chain(&tail, &f_hqr);
         if (c->sync2) chain(&tail, &f_s2);
@@ -1080,7 +1102,7 @@ static int vk_init_one(void)
     uint32_t nx = 0;
     if (!v13) {
         if (!v12) {                     /* core in 1.2 */
-            exts[nx++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+            if (c->timeline_semaphore) exts[nx++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
             if (c->bindless) exts[nx++] = VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
             if (c->host_query_reset) exts[nx++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
 #ifdef XBASED_DOZEN
