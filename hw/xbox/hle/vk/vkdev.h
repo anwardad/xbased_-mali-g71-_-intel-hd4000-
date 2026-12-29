@@ -94,7 +94,8 @@ typedef struct HleCaps {
     /* Below Vulkan 1.3 (older drivers, Mesa's hasvk): 1.3's parts from their
      * extensions where the driver has them, else emulated (vk/compat.c); each
      * true on a 1.3 device */
-    bool vk13;                  /* else timeline semaphores and descriptor indexing from
+    bool vk13;
+    bool timeline_semaphore;    /* native timeline semaphore, else fence/queue-idle completion */                  /* else timeline semaphores and descriptor indexing from
                                    their extensions, SPIR-V 1.3 (shader/glsl_compile.c) */
     bool dyn_render;            /* dynamic rendering, else render passes (compat.c) */
     bool sync2;                 /* synchronization2, else 1.0's barriers and submits */
