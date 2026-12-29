@@ -428,6 +428,7 @@ static VkResult VKAPI_CALL c_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 
     }
     for (uint32_t i = 0; i < n; i++) {
         const VkSubmitInfo2 *x = &s[i];
+        bool has_timeline_values = false;
         if (x->waitSemaphoreInfoCount > NE || x->commandBufferInfoCount > NE ||
             x->signalSemaphoreInfoCount > NE) {
             hle_log("xbased-hle-back", "compat: a submit of %u waits, %u command buffers, %u "
@@ -440,6 +441,7 @@ static VkResult VKAPI_CALL c_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 
             VkPipelineStageFlags st = hle_compat_stages(w->stageMask);
             ws[i][j] = w->semaphore;
             wv[i][j] = w->value;
+            has_timeline_values |= w->value != 0;
             wst[i][j] = st ? st : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         }
         for (uint32_t j = 0; j < x->commandBufferInfoCount; j++) {
@@ -448,6 +450,7 @@ static VkResult VKAPI_CALL c_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 
         for (uint32_t j = 0; j < x->signalSemaphoreInfoCount; j++) {
             ss[i][j] = x->pSignalSemaphoreInfos[j].semaphore;
             sv[i][j] = x->pSignalSemaphoreInfos[j].value;
+            has_timeline_values |= sv[i][j] != 0;
         }
         ti[i] = (VkTimelineSemaphoreSubmitInfo){
             .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -455,7 +458,7 @@ static VkResult VKAPI_CALL c_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 
             .signalSemaphoreValueCount = x->signalSemaphoreInfoCount,
             .pSignalSemaphoreValues = sv[i] };
         si[i] = (VkSubmitInfo){
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti[i],
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = has_timeline_values ? &ti[i] : NULL,
             .waitSemaphoreCount = x->waitSemaphoreInfoCount, .pWaitSemaphores = ws[i],
             .pWaitDstStageMask = wst[i],
             .commandBufferCount = x->commandBufferInfoCount, .pCommandBuffers = cbs[i],
